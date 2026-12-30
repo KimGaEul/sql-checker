@@ -1,0 +1,27 @@
+SET NOCOUNT ON
+IF DB_ID('lk') IS NULL CREATE DATABASE lk
+GO
+ALTER DATABASE lk SET RECOVERY SIMPLE
+GO
+USE lk
+GO
+IF OBJECT_ID('base') IS NULL SELECT TOP (1500000) a=CAST(ROW_NUMBER() OVER(ORDER BY (SELECT 1)) AS int), b=CAST(1 AS int), c=CAST('x' AS varchar(50)), f=CAST(REPLICATE('y',150) AS char(150)) INTO base FROM sys.all_columns x CROSS JOIN sys.all_columns y
+IF OBJECT_ID('par') IS NULL BEGIN CREATE TABLE par(b int PRIMARY KEY) INSERT par VALUES(1) END
+DROP TABLE IF EXISTS win, prb
+CREATE TABLE win(n varchar(40), s datetime2, e datetime2, err nvarchar(300))
+CREATE TABLE prb(t datetime2, r bit, w bit)
+GO
+CREATE OR ALTER PROC one @n varchar(40), @prep nvarchar(max), @op nvarchar(max) AS
+BEGIN
+ SET NOCOUNT ON
+ DROP TABLE IF EXISTS t
+ SELECT * INTO t FROM base
+ ALTER TABLE t ALTER COLUMN a int NOT NULL
+ IF @prep<>'' EXEC(@prep)
+ WAITFOR DELAY '00:00:00.3'
+ DECLARE @s datetime2=SYSDATETIME(),@e nvarchar(300)
+ BEGIN TRY EXEC(@op) END TRY BEGIN CATCH SET @e=ERROR_MESSAGE() END CATCH
+ INSERT win VALUES(@n,@s,SYSDATETIME(),@e)
+ WAITFOR DELAY '00:00:00.1'
+END
+GO

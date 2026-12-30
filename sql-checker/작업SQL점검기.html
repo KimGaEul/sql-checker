@@ -1,0 +1,568 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>작업 SQL 위험 점검기</title>
+<style>
+body{font-family:"Malgun Gothic","맑은 고딕",sans-serif;font-size:14px;color:#1f2328;background:#f6f7f9;margin:0}
+main{max-width:1280px;margin:0 auto;padding:20px}
+h1{font-size:20px;margin:0 0 4px}
+.sub{color:#57606a;margin:0 0 14px}
+textarea{box-sizing:border-box;width:100%;height:260px;font:13px/1.5 Consolas,"D2Coding",monospace;padding:10px;border:1px solid #c4cad1;border-radius:6px;background:#fff;resize:vertical;white-space:pre;overflow:auto}
+textarea.drag{border:2px dashed #0b62c4;background:#eef5fd}
+.bar{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;margin:10px 0}
+button{font:inherit;padding:7px 18px;border-radius:6px;border:1px solid #c4cad1;background:#fff;cursor:pointer}
+#run{background:#0b62c4;border-color:#0b62c4;color:#fff;font-weight:bold}
+.ed.need{outline:2px solid #c62828;outline-offset:5px;border-radius:4px}
+.hint{color:#57606a;font-size:13px}
+#msg{font-weight:bold;margin:12px 0;white-space:pre-line}
+#msg.bad{color:#b3261e}
+table{border-collapse:collapse;width:100%;background:#fff}
+th,td{border:1px solid #d8dde3;padding:8px 10px;text-align:left;vertical-align:top;line-height:1.5}
+th{background:#eceff3;white-space:nowrap}
+td.n{text-align:right;white-space:nowrap}
+td.s{font-family:Consolas,"D2Coding",monospace;font-size:13px;word-break:break-all;width:30%}
+.tag{display:inline-block;padding:1px 9px;border-radius:10px;font-weight:bold;white-space:nowrap}
+.위험{background:#fde7e5;color:#a01b13}.주의{background:#fff1cc;color:#7a5200}.못봄{background:#e6e8eb;color:#3f464d}
+.old #tbl{opacity:.4}
+.blind{background:#e6e8eb;border-radius:6px;padding:10px 14px;margin-top:12px;line-height:1.6}
+</style>
+</head>
+<body>
+<main>
+<h1>작업 SQL 위험 점검기</h1>
+<p class="sub">MSSQL 2022용. DB에 접속하지 않고 SQL을 실행하지도 않아. 글자만 보고 점검해.</p>
+<textarea id="sql" spellcheck="false" placeholder="여기에 SQL을 붙여넣거나 .sql 파일을 끌어다 놔"></textarea>
+<div class="bar">
+  <span class="ed" id="edbox">에디션:
+    <label><input type="radio" name="ed" value="E"> Enterprise</label>
+    <label><input type="radio" name="ed" value="S"> Standard</label></span>
+  <button id="run">점검하기</button>
+  <button id="pick">파일 열기</button><input type="file" id="file" accept=".sql,.txt" hidden>
+  <span class="hint">에디션 모르면 SELECT SERVERPROPERTY('Edition') 로 확인. Developer는 Enterprise로 고르면 돼.</span>
+</div>
+<div id="out"><div id="msg" role="status"></div><div id="tbl"></div></div>
+<p class="hint">규칙 11개만 봐. 호출하는 프로시저 속, 트리거, 테이블 크기, 걸리는 시간은 알 수 없어.</p>
+</main>
+<script>
+"use strict";
+/* ---------- 1. SQL을 단어로 쪼개기 (주석, 문자열은 여기서 걸러진다) ---------- */
+function tokenize(src){
+  const T=[], bad=[]; let i=0, line=1; const n=src.length;
+  const W0=/[\p{L}_#@\uE000]/u, W=/[\p{L}\p{N}_@#$\uE000\uE001\uE003]/u;
+  while(i<n){
+    const c=src[i], d=src[i+1], s=i, l=line;
+    if(c==="\n"){line++;i++;continue}
+    if(/\s/.test(c)||c==="\uFEFF"){i++;continue}
+    if(c==="-"&&d==="-"){while(i<n&&src[i]!=="\n")i++;continue}
+    if(c==="/"&&d==="*"){
+      let k=1;i+=2;
+      while(i<n&&k){
+        if(src[i]==="/"&&src[i+1]==="*"){k++;i+=2}
+        else if(src[i]==="*"&&src[i+1]==="/"){k--;i+=2}
+        else{if(src[i]==="\n")line++;i++}
+      }
+      if(k)bad.push({line:l,what:"주석(/*)"});
+      continue;
+    }
+    const q=c==="'"?"'":c==='"'?'"':c==="["?"]":(c==="N"||c==="n")&&d==="'"?"'":"";
+    if(q){
+      i+=(c==="N"||c==="n")?2:1; const v0=i; let ok=false;
+      while(i<n){
+        if(src[i]===q){if(src[i+1]===q){i+=2;continue}ok=true;break}
+        if(src[i]==="\n")line++; i++;
+      }
+      const v=src.slice(v0,i); if(ok)i++; else bad.push({line:l,what:q==="]"?"대괄호([)":"따옴표("+q+")"});
+      T.push({t:q==="'"?"str":"id",v:v.split(q+q).join(q),up:"",s,e:i,line:l}); continue;
+    }
+    if(c==="\uE003"){ // 숫자가 들어갈 빈칸
+      while(i<n&&src[i]!=="\uE001")i++; i++;
+      T.push({t:"num",v:src.slice(s,i),up:"",s,e:i,line:l}); continue;
+    }
+    if(W0.test(c)){
+      i++; while(i<n&&W.test(src[i]))i++;
+      const v=src.slice(s,i);
+      T.push({t:c==="@"?"var":c==="#"?"id":"w",v,up:c==="@"||c==="#"?"":v.toUpperCase(),s,e:i,line:l}); continue;
+    }
+    if(/[0-9]/.test(c)){
+      const m=/^(0x[0-9a-f]*|[0-9]*\.?[0-9]*(e[+-]?[0-9]+)?)/i.exec(src.slice(i,i+400)); i+=Math.max(1,m[0].length);
+      T.push({t:"num",v:src.slice(s,i),up:"",s,e:i,line:l}); continue;
+    }
+    i++; T.push({t:"p",v:c,up:"",s,e:i,line:l});
+  }
+  return {T,bad};
+}
+
+/* ---------- 2. 문장 단위로 자르기 ---------- */
+const START=new Set(("SELECT INSERT UPDATE DELETE MERGE TRUNCATE DROP CREATE ALTER EXEC EXECUTE DECLARE SET IF ELSE WHILE BEGIN END "+
+ "COMMIT ROLLBACK SAVE PRINT RETURN USE GRANT REVOKE DENY WITH RAISERROR WAITFOR OPEN CLOSE DEALLOCATE FETCH BACKUP RESTORE RECEIVE DBCC KILL GOTO BREAK CONTINUE").split(" "));
+const OBJ=new Set("TABLE DATABASE INDEX PROC PROCEDURE VIEW FUNCTION TRIGGER SCHEMA TYPE USER LOGIN ROLE SEQUENCE SYNONYM STATISTICS CONSTRAINT".split(" "));
+const MODULE=new Set("PROC PROCEDURE FUNCTION TRIGGER VIEW".split(" "));
+const up=(a,i)=>a[i]?a[i].up:"", ch=(a,i)=>a[i]&&a[i].t==="p"?a[i].v:"";
+
+function nameAt(a,i){ // db.schema.table 읽기
+  const parts=[]; let j=i, want=true;
+  for(;;){
+    const x=a[j];
+    if(want&&x&&(x.t==="id"||x.t==="w"||x.t==="var")){parts.push(x.v);j++;want=false}
+    else if(x&&ch(a,j)==="."){if(want)parts.push("");j++;want=true}
+    else break;
+  }
+  if(!parts.length)return null;
+  return {parts,end:j,last:parts[parts.length-1],text:parts.join(".")};
+}
+function closeParen(a,i){let k=0;for(let j=i;j<a.length;j++){const c=ch(a,j);if(c==="(")k++;else if(c===")"&&--k===0)return j}return a.length-1}
+
+function isGo(src,T,i){
+  const t=T[i]; if(t.up!=="GO")return 0;
+  const a=src.lastIndexOf("\n",t.s-1)+1; let b=src.indexOf("\n",t.s); if(b<0)b=src.length;
+  if(i&&T[i-1].e>a)return 0;
+  let k=i+1; if(T[k]&&T[k].s<b&&T[k].t==="num")k++;
+  while(T[k]&&T[k].s<b&&ch(T,k)===";")k++;
+  return T[k]&&T[k].s<b?0:k-i;
+}
+function cteAt(T,i){ // WITH 이름 AS (...) 인지 확인하고 이름별 내용을 돌려준다
+  let j=i+1; const m=new Map();
+  for(;;){
+    if(!T[j]||(T[j].t!=="w"&&T[j].t!=="id"))return null;
+    const nm=T[j].v.toLowerCase(); j++;
+    if(ch(T,j)==="(")j=closeParen(T,j)+1;
+    if(up(T,j)!=="AS"||ch(T,j+1)!=="(")return null;
+    const e=closeParen(T,j+1); m.set(nm,T.slice(j+2,e)); j=e+1;
+    if(ch(T,j)===","){j++;continue}
+    return m;
+  }
+}
+function split(src,T,bad){
+  const out=[]; let cur=null, depth=0, cas=0, mod=0, header=false, modNo=0, batch=1, cond=null, blocks=[], ctes=null, db="", open=0;
+  const reset=()=>{if(depth>0)bad.push({line:open,what:"괄호(()",part:true});cur=null;depth=0;cas=0};
+  function keep(i){ // 앞 문장에 이어지는 단어면 true
+    const u=T[i].up,p=up(T,i-1),x=up(T,i+1);
+    if(ch(T,i-1)===".")return true;
+    if(u==="IF"&&x==="EXISTS"&&ch(T,i+2)!=="(")return true;
+    if(u==="WITH")return !cteAt(T,i);
+    if(u==="RECEIVE")return x!=="TOP"&&ch(T,i+1)!=="*";
+    if(u==="UPDATE"&&ch(T,i+1)==="(")return true; // 트리거의 UPDATE(컬럼) 함수
+    if(u==="MERGE"&&(x==="JOIN"||x==="RANGE"&&ch(T,i+2)==="("))return true;
+    if(u==="GRANT"&&p==="WITH"||u==="ROLLBACK"&&p==="WITH")return true;
+    if(!cur)return false;
+    const v=cur.verb,o=up(cur.a,1);
+    if(v==="MERGE")return true;
+    if((v==="GRANT"||v==="REVOKE"||v==="DENY")&&!cur.a.some(t=>t.up==="TO"||t.up==="FROM"))return true;
+    if((u==="UPDATE"||u==="DELETE")&&(p==="FOR"||p==="BEFORE"||p==="AFTER"||p==="ON"&&(v==="ALTER"||v==="CREATE")&&o==="TABLE"))return true;
+    const bare=v==="ALTER"&&o==="TABLE"&&(nameAt(cur.a,2)||{}).end===cur.a.length;
+    if(u==="SET"&&(p==="UPDATE"||p==="DELETE"||v==="ALTER"&&(o!=="TABLE"||bare)||v==="UPDATE"&&!cur.a.some(t=>t.up==="SET")))return true;
+    if(v==="ALTER"){
+      if(u==="DROP")return o==="TABLE"?bare:!OBJ.has(x);
+      if(u==="ALTER")return bare&&x==="COLUMN";
+    }
+    if(u==="ALTER"&&p==="OR")return true;
+    return false;
+  }
+  for(let i=0;i<T.length;i++){
+    const t=T[i],c=ch(T,i),g=isGo(src,T,i);
+    if(g){reset();mod=0;header=false;blocks=[];cond=null;ctes=null;batch++;i+=g-1;continue}
+    if(header){
+      if(c==="("){if(!depth)open=t.line;depth++} else if(c===")")depth=Math.max(0,depth-1);
+      if(cur)cur.a.push(t);
+      if(t.up==="AS"&&depth===0&&!/^EXEC(UTE)?$/.test(up(T,i-1))&&T[i-1].t!=="var"){header=false;reset()}
+      continue;
+    }
+    if(c===";"){reset();ctes=null;continue}
+    if(c==="("){if(!depth)open=t.line;depth++} else if(c===")")depth=Math.max(0,depth-1);
+    if(depth===0&&t.up==="CASE")cas++;
+    if(depth===0&&cas&&(t.up==="END"||t.up==="ELSE")){if(t.up==="END")cas--;if(cur)cur.a.push(t);continue}
+    const first=!cur&&(t.t==="w"||t.t==="id"&&t.v.includes("\uE002"));
+    if(first||depth===0&&START.has(t.up)&&!keep(i)){
+      const u=t.up,x=up(T,i+1);
+      if(u!=="SELECT"&&u!=="UPDATE"&&u!=="DELETE"&&u!=="INSERT"&&u!=="MERGE"||!cur||cur.verb!=="WITH")ctes=null;
+      if(cond&&cond.ifs){const q=cond.ifs.a;cond.tran=q.some(z=>/^(@@TRANCOUNT|XACT_STATE)$/i.test(z.v))&&!q.some(z=>/^(@@ERROR|AND|-)$/i.test(z.v));cond.count=q.some(z=>/^@@TRANCOUNT$/i.test(z.v));cond.ifs=null}
+      const ifs=blocks.map(b=>b.cond).concat(cond).filter(Boolean);
+      cur={verb:u,a:[t],mod,batch,path:blocks.slice(),cond:ifs.length>0,ifs,katch:blocks.some(b=>b.katch),ctes,db}; out.push(cur); cas=0;
+      if(u==="CASE")cas=1;
+      if(u==="WITH")ctes=cteAt(T,i);
+      if(u==="IF")cond={ifs:cur}; else if(u==="ELSE")cond={}; else if(u==="WHILE")cond={loop:true};
+      else if(u==="BEGIN"&&!/^(TRAN|TRANSACTION|DISTRIBUTED|DIALOG|CONVERSATION)$/.test(x)){blocks.push({cond,katch:x==="CATCH",tri:x==="TRY"||x==="CATCH"});cond=null}
+      else if(u==="END"&&x!=="CONVERSATION")blocks.pop();
+      else if(u!=="WITH")cond=null;
+      if(u==="USE"){const m=nameAt(T,i+1);if(m)db=m.last.toLowerCase()}
+      if(u==="CREATE"||u==="ALTER"){
+        const k=x==="OR"&&up(T,i+2)==="ALTER"?i+3:i+1;
+        if(MODULE.has(up(T,k))){header=true;mod=++modNo;depth=0}
+      }
+      continue;
+    }
+    if(cur)cur.a.push(t);
+  }
+  reset();
+  return out;
+}
+
+/* 정상으로 끝까지 갔을 때 안 닫히는 BEGIN TRAN 찾기 */
+function openTrans(S){
+  const by=new Map();
+  for(const s of S){
+    if(!by.has(s.mod))by.set(s.mod,{st:[],save:new Set()});
+    const m=by.get(s.mod),o=up(s.a,1),i=/^(TRAN|TRANSACTION)$/.test(o)?2:1;
+    const name=s.a[i]?s.a[i].v.toLowerCase():"";
+    if(s.verb==="SAVE")m.save.add(name);
+    if(s.verb==="BEGIN"&&(i===2||o==="DISTRIBUTED")){
+      if(!(m.st.length&&s.ifs.some(c=>c.count)))m.st.push(s); // IF @@TRANCOUNT = 0 BEGIN TRAN
+    }
+    const top=m.st[m.st.length-1];
+    if(!top||s.katch&&!top.katch)continue; // CATCH는 오류 났을 때만 지나간다
+    if(s.verb==="COMMIT")m.st.pop();
+    if(s.verb==="ROLLBACK"&&!(i===2&&m.save.has(name))){
+      const extra=s.ifs.filter(c=>!c.loop&&!top.ifs.includes(c));
+      if(extra.every(c=>c.tran))m.st=[];
+    }
+  }
+  return new Set([...by.values()].flatMap(m=>m.st));
+}
+
+/* 조립 SQL: 조각을 이어 붙여 읽을 수 있는 글로 만든다
+   빈칸은 \uE000이름\uE001(뭐가 올지 모름), \uE002식\uE001(이름 하나), \uE003이름\uE001(숫자)로 채운다 */
+const NUMT=/^(int|bigint|smallint|tinyint|bit|decimal|numeric|money|smallmoney)$/i, CHART=/^(char|varchar|nchar|nvarchar)$/i;
+const HOLE="\uE000", show=q=>q.replace(/[\uE000\uE002\uE003]/g,"〈").replace(/\uE001/g,"〉");
+function cut(a,sep){ // 괄호 밖의 + 나 , 로 나누기
+  const r=[]; let k=0,c=[];
+  for(const t of a){
+    if(t.t==="p"){if(t.v==="(")k++;if(t.v===")")k--;if(!k&&t.v===sep){r.push(c);c=[];continue}}
+    c.push(t);
+  }
+  r.push(c); return r;
+}
+function litOf(src,t,M){ // 문자열 토큰의 실제 내용과 글자별 원본 줄 번호
+  let i=t.s+(src[t.s]==="'"?1:2), e=t.e-1, line=t.line, x="", L=[];
+  for(;i<e;i++){x+=src[i];L.push(M?M[i]:line);if(src[i]==="\n")line++;if(src[i]==="'")i++}
+  return {x,L};
+}
+function pieces(src,a,nums,M){ // 조각마다 나올 수 있는 글 목록. 모르는 조각이면 hole
+  const one=(x,line)=>({x,L:Array(x.length).fill(line)});
+  return cut(a,"+").map(q=>{
+    const f=q[0], ln=f?f.line:0, vars=q.filter(t=>t.t==="var").map(t=>t.v);
+    const nm=(vars.length===1?vars[0]:"…").replace(/[^\p{L}\p{N}_@]/gu,"…");
+    if(!f)return {hole:true,alt:[one("",0)]};
+    if(q.length===1&&f.t==="str"){const z=litOf(src,f,M),uni=src[f.s]!=="'";return {alt:[z],hole:z.x.includes(HOLE),uni,max:z.x.length>(uni?4000:8000)}} // 중첩 EXEC에 모르는 글이 통째로 들어온 경우
+    if(ch(q,0)==="("&&closeParen(q,0)===q.length-1){const z=join(src,q.slice(1,-1),nums,M);return {alt:z.texts,hole:z.hole,max:z.max,uni:z.uni}}
+    if((f.up==="CAST"||f.up==="CONVERT")&&ch(q,1)==="("&&closeParen(q,1)===q.length-1&&!vars.length&&q.some(t=>t.t==="str")){ // 글자를 형식만 바꾼 것
+      const b=q.slice(2,-1), g=cut(b,","), k=b.length-1; let ty=null,ex=null;
+      if(f.up==="CONVERT"&&g.length===2){ty=g[0];ex=g[1]}
+      if(f.up==="CAST"){let d=0,at=-1;b.forEach((t,i)=>{if(t.t==="p"&&t.v==="(")d++;if(t.t==="p"&&t.v===")")d--;if(!d&&t.up==="AS")at=i});if(at>0){ex=b.slice(0,at);ty=b.slice(at+1)}}
+      if(ty&&ty[0]&&CHART.test(ty[0].v)){
+        const max=up(ty,2)==="MAX", len=max?Infinity:ty.length===4?+ty[2].v:30, z=join(src,ex,nums,M);
+        return {alt:z.texts,hole:z.hole||z.texts.some(t=>t.x.length>len),max,uni:/^n/i.test(ty[0].v)};
+      }
+    }
+    if(q.length===4&&(f.up==="CHAR"||f.up==="NCHAR")&&ch(q,1)==="("&&/^(9|10|13|3[2-9]|[4-9]\d|1[01]\d|12[0-6])$/.test(q[2].v)){const k=+q[2].v;return {alt:[one(k===10||k===13?"\n":k===9?" ":String.fromCharCode(k),ln)],uni:f.up==="NCHAR"}}
+    if(f.up==="QUOTENAME"&&ch(q,1)==="("&&closeParen(q,1)===q.length-1){
+      const g=cut(q.slice(2,-1),","), d=g.length===1?"[":g.length===2&&g[1].length===1&&g[1][0].t==="str"?g[1][0].v:"";
+      const ex=g[0].length?src.slice(g[0][0].s,g[0][g[0].length-1].e).replace(/\s+/g," ").replace(/'/g,"’").replace(/\[/g,"(").replace(/\]/g,")"):"";
+      if(d==="["||d==="]"||d==='"')return {alt:[one("[\uE002"+ex+"\uE001]",ln)],uni:true};
+      if(d==="'")return {alt:[one("'"+HOLE+nm+"\uE001'",ln)],uni:true};
+    }
+    if((f.up==="CONVERT"||f.up==="CAST")&&ch(q,1)==="("&&closeParen(q,1)===q.length-1&&vars.length&&q.some(t=>CHART.test(t.v))&&
+       vars.every(v=>nums.has(v.toLowerCase()))&&q.slice(2).every(t=>t.t==="p"||t.t==="num"||t.t==="var"||t.up==="AS"||CHART.test(t.v)))return {alt:[one("\uE003"+nm+"\uE001",ln)],uni:q.some(t=>/^n(var)?char$/i.test(t.v))};
+    if(f.up==="CASE"&&q[q.length-1].up==="END"){
+      const alt=[]; let good=true;
+      q.forEach((t,i)=>{
+        if(i&&t.up==="CASE")good=false;
+        if(t.up==="THEN"||t.up==="ELSE"){if(q[i+1]&&q[i+1].t==="str"&&/^(WHEN|ELSE|END)$/.test(up(q,i+2)))alt.push(litOf(src,q[i+1],M));else good=false}
+      });
+      if(good&&alt.length)return {alt,uni:q.some(t=>t.t==="str"&&src[t.s]!=="'")};
+    }
+    return {hole:true,alt:[one(HOLE+nm+"\uE001",ln)]};
+  });
+}
+function join(src,a,nums,M){ // 조각을 이어 붙인다. 앞에서부터 붙이다 4,000자(varchar는 8,000자)를 넘으면 MSSQL이 잘라버린다
+  const P=pieces(src,a,nums,M); let texts=[{x:"",L:[]}], hole=P.some(q=>q.hole), max=false, uni=false, len=0;
+  for(const q of P){
+    if(texts.length*q.alt.length>64){hole=true;q.alt=q.alt.slice(0,1)}
+    texts=texts.flatMap(t=>q.alt.map(z=>({x:t.x+z.x,L:t.L.concat(z.L)})));
+    max=max||!!q.max; uni=uni||!!q.uni; len+=Math.max(...q.alt.map(z=>size(z.x)));
+    if(!max&&P.length>1&&len>(uni?4000:8000))hole=true;
+  }
+  return {hole,texts,max,uni,none:P.every(q=>q.hole&&q.alt.every(z=>/^(\uE000[^\uE001]*\uE001)?$/.test(z.x)))};
+}
+const size=x=>x.replace(/[\uE000\uE002\uE003][^\uE001]*\uE001/g,"x").length;
+function numVars(S,batch){
+  const n=new Set();
+  for(const z of S)if(z.batch===batch&&/^(DECLARE|CREATE|ALTER)$/.test(z.verb))
+    z.a.forEach((t,i)=>{if(t.t==="var"){const k=up(z.a,i+1)==="AS"?i+2:i+1;if(z.a[k]&&NUMT.test(z.a[k].v))n.add(t.v.toLowerCase())}});
+  return n;
+}
+function varLen(S,batch,name){ // @sql 변수에 들어가는 최대 글자 수
+  for(const z of S)if(z.batch===batch&&/^(DECLARE|CREATE|ALTER)$/.test(z.verb))
+    for(let i=1;i<z.a.length;i++)if(z.a[i].t==="var"&&z.a[i].v.toLowerCase()===name){
+      const k=up(z.a,i+1)==="AS"?i+2:i+1,t=up(z.a,k);
+      if(t==="SYSNAME")return 128;
+      if(CHART.test(t))return ch(z.a,k+1)!=="("?1:/^\d+$/.test(z.a[k+2].v)?+z.a[k+2].v:Infinity;
+    }
+  return Infinity;
+}
+function lastSet(S,k,name){ // EXEC(@sql) 앞에서 마지막으로 @sql을 바꾼 문장을 찾는다. 반드시 거쳐 오는 게 아니면 null
+  const me=S[k], is=t=>t&&t.t==="var"&&t.v.toLowerCase()===name;
+  const same=z=>z.batch===me.batch&&z.mod===me.mod;
+  const writes=z=>!/^(IF|WHILE|PRINT|RETURN)$/.test(z.verb)&&z.a.some((t,j)=>is(t)&&(z.verb==="FETCH"||z.verb==="DECLARE"&&j>0||/^(OUTPUT|OUT)$/.test(up(z.a,j+1))||ch(z.a,j+1)==="="&&!(j>1&&/^EXEC/.test(z.verb))||/[+\-*\/%&|^]/.test(ch(z.a,j+1))&&ch(z.a,j+2)==="="));
+  let w=-1;
+  for(let i=k-1;i>=0&&same(S[i]);i--){
+    const a=S[i].a;
+    if(a.some((t,j)=>ch(a,j)===":"&&ch(a,j-1)!==":"&&ch(a,j+1)!==":"))return null; // 라벨: GOTO로 건너뛸 수 있다
+    if(writes(S[i])){w=i;break}
+  }
+  if(w<0)return null;
+  const z=S[w],a=z.a;
+  if(!z.ifs.every(c=>me.ifs.includes(c))||z.path.some(b=>b.tri&&!me.path.includes(b)))return null;
+  for(const c of me.ifs)if(c.loop&&!z.ifs.includes(c)&&S.some((y,i)=>i>=k&&same(y)&&y.ifs.includes(c)&&writes(y)))return null; // 반복문 뒤쪽에서 바뀐다
+  if(z.verb==="DECLARE"){const j=a.findIndex(is),g=cut(a.slice(j),",")[0],e=g.findIndex(t=>t.t==="p"&&t.v==="=");return e>0?g.slice(e+1):null}
+  if(!is(a[1])||a.slice(2).some((t,j)=>is(t)&&ch(a,j+3)==="="))return null;
+  if(z.verb==="SET")return ch(a,2)==="="?a.slice(3):ch(a,2)==="+"&&ch(a,3)==="="?[a[1],a[2]].concat(a.slice(4)):null; // += 는 앞부분을 모르는 것으로
+  if(z.verb==="SELECT"&&ch(a,2)==="="&&cut(a.slice(3),",").length===1&&!a.some(t=>/^(FROM|WHERE|UNION|TOP)$/.test(t.up)))return a.slice(3);
+  return null;
+}
+/* EXEC 한 줄이 실행할 글을 돌려준다. {hole, texts:[{x,L}]} 또는 null(못 봄) */
+function dynText(src,S,k,M){
+  const s=S[k],a=s.a; let e=null;
+  if(ch(a,1)==="(")e=cut(a.slice(2,closeParen(a,1)),",")[0];
+  else{
+    const j=a.findIndex(t=>t.v.toLowerCase()==="sp_executesql"); if(j<0)return null;
+    e=cut(a.slice(j+1),",")[0]; if(e[0]&&/^@(stmt|statement)$/i.test(e[0].v)&&ch(e,1)==="=")e=e.slice(2);
+  }
+  if(!e.length)return null; let max=Infinity;
+  if(e.length===1&&e[0].t==="var"){max=varLen(S,s.batch,e[0].v.toLowerCase());e=lastSet(S,k,e[0].v.toLowerCase());if(!e||!e.length)return null}
+  const z=join(src,e,numVars(S,s.batch),M);
+  if(z.none)return null;
+  return {hole:z.hole||z.texts.some(t=>size(t.x)>max),texts:z.texts}; // 변수보다 길면 뒤가 잘린다
+}
+function alwaysTrue(a){ // 1=1 처럼 항상 참인 조건만 있는지
+  while(ch(a,0)==="("&&closeParen(a,0)===a.length-1&&a.length>2)a=a.slice(1,-1);
+  const by=w=>{const r=[];let k=0,c=[];for(const t of a){if(t.t==="p"&&t.v==="(")k++;if(t.t==="p"&&t.v===")")k--;if(!k&&t.up===w){r.push(c);c=[]}else c.push(t)}r.push(c);return r};
+  let g=by("OR"); if(g.length>1)return g.some(alwaysTrue);
+  g=by("AND"); if(g.length>1)return g.every(alwaysTrue);
+  return a.length===3&&ch(a,1)==="="&&a[0].t===a[2].t&&(a[0].t==="num"||a[0].t==="str")&&a[0].v===a[2].v&&!a[0].v.includes(HOLE);
+}
+
+/* ---------- 3. 규칙 11개 ---------- */
+function check(src,ed){
+  return scan(src.replace(/\r\n?/g,"\n"),ed,null).map((r,i)=>[r,i]).sort((x,y)=>x[0].line-y[0].line||x[1]-y[1]).map(x=>x[0]);
+}
+function scan(src,ed,inner){ // inner: 조립 SQL 속을 볼 때 {L:글자별 원본 줄, made, db, deep}
+  const {T,bad}=tokenize(src); if(inner)for(const t of T)t.line=inner.L[t.s];
+  const S=split(src,T,bad), R=[], ent=ed==="E", made=new Set(inner?inner.made:[]), left=openTrans(S);
+  if(inner)for(const s of S)s.db=s.db||inner.db;
+  const key=(nm,db)=>{const p=nm.parts,n=p.length;return [n>2&&p[n-3]||db,n>1&&p[n-2]||"dbo",p[n-1]].join("\u0001").toLowerCase()};
+  const temp=nm=>/^#(?!#)/.test(nm.last)||/^@/.test(nm.parts[0]);
+  for(let si=0;si<S.length;si++){
+    const s=S[si], a=s.a, dep=[]; let k=0;
+    for(let i=0;i<a.length;i++){if(ch(a,i)===")")k--;dep.push(k);if(ch(a,i)==="(")k++}
+    const find=(w,from=0)=>{for(let i=from;i<a.length;i++)if(dep[i]===0&&a[i].up===w)return i;return -1};
+    const has=w=>find(w)>=0;
+    let q=null;
+    const add=(rule,lv,why,fix,tok)=>{
+      if(q===null){q=src.slice(a[0].s,a[a.length-1].e).replace(/\s+/g," ");if(q.length>140)q=q.slice(0,140)+" …"}
+      if(rule&&rule!==1&&inner&&a.some(t=>t.t!=="str"&&t.v.includes(HOLE)))why+=" (빈칸에 뭐가 들어가는지에 따라 달라질 수 있어)";
+      if(s.mod&&rule)why+=" (프로시저, 함수, 트리거 본문이라 지금 바로가 아니라 호출될 때 실행돼)";
+      R.push({line:(tok||a[0]).line,lv,rule,sql:show(q),why,fix});
+    };
+    const skip=nm=>nm&&(temp(nm)||made.has(key(nm,s.db)));
+    let online=false;
+    for(let i=0;i<a.length;i++)if(a[i].up==="ONLINE"&&ch(a,i+1)==="="&&up(a,i+2)==="ON"){online=true;if(!ent)add(6,"위험","ONLINE = ON은 Enterprise에서만 돼. Standard에서는 못 써.","ONLINE = ON을 빼고, 서비스 멈춰도 되는 작업 시간을 따로 잡아.",a[i]);break}
+    const v=s.verb,o=up(a,1);
+
+    /* 1. WHERE 없는 UPDATE, DELETE */
+    if((v==="UPDATE"&&o!=="STATISTICS"||v==="DELETE")){
+      const wh=find("WHERE"), op=find("OPTION"), fake=wh>=0&&alwaysTrue(a.slice(wh+1,op>wh?op:a.length));
+      if(wh<0||fake){
+      let i=1,top=false;
+      if(up(a,i)==="TOP"){top=true;i=ch(a,i+1)==="("?closeParen(a,i+1)+1:i+2;if(up(a,i)==="PERCENT")i++}
+      if(v==="DELETE"&&up(a,i)==="FROM")i++;
+      let nm=nameAt(a,i), sub=null;
+      if(nm&&nm.parts.length===1){ // 별칭이면 진짜 테이블을 찾는다
+        for(let j=nm.end;j<a.length;j++)if(dep[j]===0&&(a[j].up==="FROM"||a[j].up==="JOIN"||ch(a,j)===",")){
+          let r=nameAt(a,j+1);
+          const inner=ch(a,j+1)==="("; if(inner)r={end:closeParen(a,j+1)+1}; if(!r)continue;
+          const al=up(a,r.end)==="AS"?r.end+1:r.end;
+          if(a[al]&&a[al].v.toLowerCase()===nm.last.toLowerCase()&&(a[al].t==="w"||a[al].t==="id")){if(inner)sub=a.slice(j+2,r.end-1);else nm=r;break}
+        }
+      }
+      const body=sub||nm&&nm.parts.length===1&&s.ctes&&s.ctes.get(nm.last.toLowerCase());
+      if(!(nm&&temp(nm))){
+        const soft=top||has("JOIN")||body&&body.some(t=>t.up==="WHERE"||t.up==="TOP"||t.up==="JOIN");
+        const w=v==="UPDATE"?"수정":"삭제", no=fake?"WHERE 조건이 항상 참이야":"WHERE가 없어";
+        if(inner&&a.some(t=>t.t!=="str"&&t.v.includes(HOLE)))add(1,"주의",(fake?no:"WHERE가 안 보여")+". 변수로 채우는 빈칸에 조건이 들어 있지 않으면 전체 행이 "+w+"돼.","PRINT로 완성된 SQL을 뽑아서 WHERE가 있는지 확인해.");
+        else if(soft)add(1,"주의",no+". JOIN, TOP, WITH 쪽 조건만큼만 "+w+"되는 게 맞는지 봐야 해.","같은 조건으로 SELECT COUNT(*)를 먼저 돌려서 건수를 확인해.");
+        else add(1,"위험",(fake?"WHERE 조건이 항상 참이라":"WHERE가 없어서")+" 테이블 전체 행이 "+w+"돼.",(fake?"진짜 조건을":"WHERE를")+" 넣어. 전체가 맞으면 백업하고, 나눠서 돌리는 것도 생각해봐.");
+      }}
+    }
+
+    /* 2. DROP TABLE / DATABASE */
+    if(v==="DROP"&&(o==="TABLE"||o==="DATABASE")&&!/^(SCOPED|AUDIT|ENCRYPTION)$/.test(up(a,2))){
+      let i=2; if(up(a,i)==="IF")i+=2;
+      let real=false;
+      for(let nm;(nm=nameAt(a,i));){if(!temp(nm))real=true;if(ch(a,nm.end)!==",")break;i=nm.end+1}
+      if(real||!nameAt(a,i))add(2,"위험",(o==="TABLE"?"테이블이":"DB가")+" 통째로 사라져.",o==="TABLE"?"백업부터 확인해. 바로 지우지 말고 이름만 바꿔뒀다가 나중에 지우는 게 안전해.":"백업이랑 DB 이름을 다시 확인해.");
+    }
+    /* 11. 다른 접속을 끊는 DB 옵션 변경 (네 가지만. 2022에서 실측) */
+    if(v==="ALTER"&&o==="DATABASE"){
+      const j=a.findIndex((t,i)=>t.up==="ROLLBACK"&&up(a,i-1)==="WITH"), opt=a.find(t=>/^(SINGLE_USER|OFFLINE|RESTRICTED_USER|READ_COMMITTED_SNAPSHOT)$/.test(t.up));
+      if(j>0&&opt){const im=up(a,j+1)==="IMMEDIATE";add(11,"위험",(im?"이 DB를 쓰던 다른 접속이 바로 끊기고":"정한 시간이 지나면 이 DB를 쓰던 다른 접속이 끊기고")+", 하던 작업은 롤백돼.","누가 쓰고 있는지 sys.dm_exec_sessions로 먼저 보고, DB 이름을 다시 확인해."+(opt.up==="READ_COMMITTED_SNAPSHOT"?"":" 끝나면 원래대로 돌리는 것도 잊지 마."));}
+    }
+    /* 3. TRUNCATE */
+    if(v==="TRUNCATE"&&o==="TABLE"){
+      const nm=nameAt(a,2);
+      if(!nm||!temp(nm))add(3,"위험",has("WITH")&&a.some(t=>t.up==="PARTITIONS")?"지정한 파티션의 행이 전부 사라져.":"테이블의 모든 행이 사라져.","백업이랑 테이블 이름을 다시 확인해.");
+    }
+
+    /* 4, 5. 인덱스 */
+    const off4=(tok,extra,why)=>add(4,"위험",why||"ONLINE = ON이 없어서 작업 내내 이 테이블은 조회까지 막혀.",extra||(ent?"WITH (ONLINE = ON)을 붙여.":"Standard는 ONLINE을 못 써. 서비스 멈춰도 되는 작업 시간을 따로 잡아."),tok);
+    const off5=tok=>add(5,"주의","ONLINE = ON이 없어서 작업 내내 이 테이블은 입력, 수정, 삭제가 막혀. 조회는 돼.",ent?"WITH (ONLINE = ON)을 붙여.":"Standard는 ONLINE을 못 써. 데이터 변경이 적은 시간에 돌려.",tok);
+    if(v==="CREATE"&&!online){
+      let i=1,cl=false; if(up(a,i)==="UNIQUE")i++;
+      if(up(a,i)==="CLUSTERED"){cl=true;i++}else if(up(a,i)==="NONCLUSTERED")i++;
+      if(up(a,i)==="COLUMNSTORE")i++;
+      if(up(a,i)==="INDEX"){const j=find("ON",i);if(!skip(j>0&&nameAt(a,j+1)))cl?off4():off5()}
+    }
+    if(v==="ALTER"&&o==="INDEX"&&has("REBUILD")&&!online){const j=find("ON");if(!skip(j>0&&nameAt(a,j+1)))off4()}
+    if(v==="DROP"&&o==="INDEX"){
+      let i=2,real=false; if(up(a,i)==="IF")i+=2;
+      for(let nm;(nm=nameAt(a,i));){
+        let tb=nm,e=nm.end;
+        if(up(a,e)==="ON"){tb=nameAt(a,e+1);e=tb?tb.end:e+1}else tb={parts:nm.parts.slice(0,-1),last:nm.parts[nm.parts.length-2]||""};
+        let on=false;
+        if(up(a,e)==="WITH"&&ch(a,e+1)==="("){const z=closeParen(a,e+1);for(let j=e;j<z;j++)if(up(a,j)==="ONLINE"&&up(a,j+2)==="ON")on=true;e=z+1}
+        if(!on&&(!tb||!tb.parts.length||!skip(tb)))real=true;
+        if(ch(a,e)!==",")break; i=e+1;
+      }
+      if(real)off4(null,ent?"클러스터드 인덱스면 WITH (ONLINE = ON)을 붙여. 넌클러스터드는 ONLINE을 못 쓰니까 한가할 때 지워.":"Standard는 ONLINE을 못 써. 한가할 때 지우고, 클러스터드 인덱스면 작업 시간을 따로 잡아.","지우는 동안 이 테이블은 조회까지 막혀. 넌클러스터드는 보통 금방 끝나는데, 클러스터드는 나머지 인덱스까지 다시 만들어서 오래 걸려.");
+    }
+
+    /* ALTER TABLE: 2, 4, 5, 7, 8, 9 */
+    if(v==="ALTER"&&o==="TABLE"){
+      const nm=nameAt(a,2), safe=skip(nm); let i=nm?nm.end:2, nocheck=false, recheck=false;
+      if(up(a,i)==="WITH"&&/^(NO)?CHECK$/.test(up(a,i+1))){nocheck=up(a,i+1)==="NOCHECK";recheck=!nocheck;i+=2}
+      const act=up(a,i);
+      if(act==="DROP"&&!(nm&&temp(nm))){
+        const j=find("COLUMN",i); if(j>0)add(2,"위험","컬럼이랑 그 안의 데이터가 사라져.","이 컬럼을 쓰는 프로시저나 화면이 없는지 보고, 데이터는 따로 백업해둬.",a[j]);
+      }
+      if(act==="CHECK"&&recheck&&up(a,i+1)==="CONSTRAINT"&&!safe)add(9,"주의","기존 데이터를 전부 다시 검사해. 테이블이 크면 오래 걸리고, 그동안 조회까지 막혀.","한가할 때 돌려.");
+      if(act==="REBUILD"&&!online&&!safe)off4();
+      if(act==="ALTER"&&up(a,i+1)==="COLUMN"&&!safe)
+        add(7,"주의",online&&ent?"ONLINE을 켜도 시작이나 끝에 잠깐 테이블 전체가 잠길 수 있어.":"작업하는 동안 테이블 전체가 잠겨서(Sch-M 락) 조회도 막혀. 바꾸는 내용에 따라 오래 걸릴 수 있어.",
+          online&&ent?"긴 트랜잭션이 없는 시간에 돌려.":ent?"WITH (ONLINE = ON)을 붙일 수 있는지 봐. 안 되는 경우도 있으니 테스트 DB에서 먼저 돌려봐.":"Standard는 ONLINE을 못 써. 테스트 DB에서 시간을 재보고 작업 시간을 잡아.");
+      if(act==="ADD"&&!safe){
+        let b=i+1; const items=[];
+        for(let j=b;j<=a.length;j++)if(j===a.length||dep[j]===0&&ch(a,j)===","){if(j>b)items.push([b,j]);b=j+1}
+        for(const [x,y] of items){
+          const f=(w,z=x)=>{for(let j=z;j<y;j++)if(dep[j]===0&&a[j].up===w)return j;return -1};
+          const con=a[x].t==="w"&&/^(CONSTRAINT|PRIMARY|UNIQUE|FOREIGN|CHECK|DEFAULT|INDEX|PERIOD)$/.test(a[x].up);
+          let nn=false; for(let j=x;j<y;j++)if(dep[j]===0&&a[j].up==="NOT"&&up(a,j+1)==="NULL")nn=true;
+          const df=f("DEFAULT");
+          if(!con&&nn&&df>0){
+            const each=a.slice(df,y).some(t=>t.up==="NEWID"||t.up==="NEWSEQUENTIALID");
+            const ty=nameAt(a,x+1), lob=ty&&(/^(xml|text|ntext|image|hierarchyid|geometry|geography)$/i.test(ty.last)||ch(a,ty.end)==="("&&up(a,ty.end+1)==="MAX"), off=each||lob;
+            add(8,"주의",!ent?"Standard에서는 온라인으로 안 돼. 작업 내내 테이블 전체가 잠겨서(Sch-M 락) 조회도 막혀.":off?(each?"기본값이 행마다 달라서":"이 데이터 타입은")+" 온라인으로 안 돼. 작업 내내 테이블 전체가 잠겨서(Sch-M 락) 조회도 막혀.":"기본값이 고정값이면 온라인으로 돼. 아니면 작업 내내 테이블 전체가 잠겨(Sch-M 락).",
+              ent&&!off?"기본값이 행마다 달라지는 값이 아닌지만 확인해. 한 행이 8,060바이트 가까이 되는 테이블이면 온라인이 안 될 수도 있어.":"NULL 허용으로 먼저 추가하고, 값은 나눠서 채운 뒤 NOT NULL로 바꿔. 마지막 변경도 락은 걸려.",a[x]);
+          }
+          if(!nocheck&&(f("FOREIGN")>=0||f("CHECK")>=0||f("REFERENCES")>=0))
+            add(9,"주의","기존 데이터를 전부 검사해. 테이블이 크면 오래 걸리고, 그동안 조회까지 막혀.","한가할 때 돌려. WITH NOCHECK로 추가하면 검사는 건너뛰는데, 기존 데이터가 맞는지 보장이 안 되고 실행계획에서도 이 제약을 안 써.",a[x]);
+          const pk=f("PRIMARY"),uq=f("UNIQUE");
+          if(!online&&(pk>=0||uq>=0)){
+            off4(a[x]); // 제약으로 만들면 넌클러스터드여도 조회까지 막힌다 (2022에서 실측)
+          }
+        }
+      }
+    }
+
+    /* 10. 안 닫힌 트랜잭션 */
+    if(left.has(s)){
+      add(10,"위험","오류 없이 끝까지 돌았을 때 이걸 닫는 COMMIT이나 ROLLBACK이 안 보여. 직접 끝낼 때까지 락이 계속 남아.","끝에 COMMIT을 넣어. 눈으로 확인하고 COMMIT할 거면 창을 켜둔 채 자리 비우지 마.");
+    }
+
+    /* 못 보는 것: 문자열로 조립해 실행하는 SQL */
+    if(!/^(CREATE|ALTER|DROP|GRANT|REVOKE|DENY)$/.test(v)){
+      const ex=v==="EXEC"||v==="EXECUTE"; let i=ex?1:0;
+      if(ex&&a[1]&&a[1].t==="var"&&ch(a,2)==="=")i=3;
+      const nm=nameAt(a,!ex&&ch(a,0)==="."?1:i), p=nm&&(ex||a.length===1||a[0]===T[0]||!START.has(v))&&nm.last.toLowerCase();
+      if(ex&&ch(a,1)==="("||ex&&a[i]&&a[i].t==="var"||/^(sp_executesql|sp_msforeachtable|sp_msforeachdb)$/.test(p||"")){
+        const away=nm&&nm.parts.length>2&&nm.parts[nm.parts.length-3]||ch(a,1)==="("&&up(a,closeParen(a,1)+1)==="AT"; // 다른 DB나 다른 서버에서 실행
+        const d=(!inner||inner.deep<4)&&dynText(src,S,si,inner&&inner.L); let part=d&&d.hole; const seen=new Set();
+        if(d)for(const q of d.texts){const nth={}; const box={L:q.L,made:away?[]:made,db:s.db,deep:inner?inner.deep+1:1},F=scan(q.x,ed,box); if(box.renamed&&!away){made.clear();if(inner)inner.renamed=true} for(const f of F){
+          if(f.lv==="못봄"){part=true;continue}
+          let id=f.rule+"|"+f.line+"|"+f.lv; nth[id]=(nth[id]||0)+1; id+="|"+nth[id]; if(seen.has(id))continue; seen.add(id);
+          if(f.rule&&!f.dyn){f.dyn=true;f.why="조립 SQL 속이야. "+f.why;if(s.mod)f.why+=" (프로시저, 함수, 트리거 본문이라 지금 바로가 아니라 호출될 때 실행돼)"}
+          R.push(f);
+        }}
+        if(part)add(0,"일부","일부만 봤어.","PRINT로 완성된 SQL을 뽑아서 다시 점검해.");
+        if(!d)        add(0,"조립","이 줄은 못 봤음. 실행할 때 만들어지는 SQL이라 글자만 봐서는 알 수 없어.","EXEC 대신 PRINT로 SQL을 뽑아서 그걸 다시 점검해. PRINT는 4,000자(varchar는 8,000자)에서 잘리니까 길면 나눠서 뽑아.");
+      }else if((ex||s===S[0]&&!START.has(v))&&nm&&/[\uE002\uE003]/.test(nm.last)&&!nm.last.includes(HOLE))add(0,"조립","이 줄은 못 봤음. 프로시저 이름이 변수라 뭐가 실행되는지 알 수 없어.","EXEC 대신 PRINT로 뽑아서 어떤 프로시저인지 확인해.");
+    }
+    if(v==="ALTER"&&o==="SCHEMA"||a.some(t=>t.v.toLowerCase()==="sp_rename")){made.clear();if(inner)inner.renamed=true} // 이름이 바뀌면 새 테이블인지 알 수 없다
+    /* 이 파일에서 새로 만든 테이블 기억 (IF 안이면 이미 있던 테이블일 수 있어서 제외) */
+    if(v==="CREATE"&&o==="TABLE"&&!s.cond&&!s.mod){const nm=nameAt(a,2);if(nm&&!/[\uE000\uE003]|\uE002(?!@[\p{L}\p{N}_@#$]+\uE001)/u.test(nm.text))made.add(key(nm,s.db))}
+  }
+  for(const b of bad)R.push({line:b.line,lv:"못봄",rule:0,sql:"안 닫힌 "+b.what,why:"여기서 연 "+b.what+"가 안 닫혀서, "+(b.part?"다음 GO나 세미콜론까지는":"이 뒤는")+" 못 봤음.",fix:"닫는 기호를 넣고 다시 점검해."});
+  return R;
+}
+
+/* ---------- 4. 파일 읽기 (UTF-8, CP949, SSMS 유니코드 저장) ---------- */
+function decode(buf){
+  const b=new Uint8Array(buf);
+  if(b[0]===0xFF&&b[1]===0xFE)return new TextDecoder("utf-16le").decode(b);
+  if(b[0]===0xFE&&b[1]===0xFF)return new TextDecoder("utf-16be").decode(b);
+  try{return new TextDecoder("utf-8",{fatal:true}).decode(b)}catch(e){return new TextDecoder("euc-kr").decode(b)}
+}
+
+/* ---------- 5. 화면 ---------- */
+const $=id=>document.getElementById(id), box=$("sql"); let shown=false;
+const el=(t,txt,c)=>{const e=document.createElement(t);if(txt!=null)e.textContent=txt;if(c)e.className=c;return e};
+function say(m,bad){$("msg").textContent=m;$("msg").className=bad?"bad":""}
+function run(){
+  const r=document.querySelector("input[name=ed]:checked");
+  $("tbl").textContent="";$("out").className="";shown=false;
+  $("edbox").className="ed"+(r?"":" need");
+  if(!box.value.trim())return say("점검할 SQL을 먼저 넣어줘.",true);
+  if(!r)return say("에디션을 골라줘. 에디션에 따라 락 걸리는 게 달라.",true);
+  let L; try{L=check(box.value,r.value)}catch(e){return say("점검하다 오류가 났어. 이 SQL은 점검 안 된 걸로 봐.\n"+e.message,true)}
+  shown=true;
+  const c=k=>L.filter(x=>x.lv===k).length, dyn=L.filter(x=>x.lv==="조립"), prt=L.filter(x=>x.lv==="일부"), blind=c("못봄")+dyn.length, miss=blind+prt.length;
+  const tail=[blind?"못 본 곳 "+blind+"개":"",prt.length?"일부만 본 곳 "+prt.length+"개":""].filter(Boolean).join(", ");
+  if(!L.length)return say("11개 규칙에는 안 걸림. 안전하다는 뜻은 아니야.");
+  if(miss===L.length)say("11개 규칙에는 안 걸림. 근데 "+tail+"가 있어.");
+  else say("위험 "+c("위험")+"개, 주의 "+c("주의")+"개"+(miss?", "+tail:""));
+  const rows=L.filter(x=>x.lv!=="조립"&&x.lv!=="일부"), t=el("table"),h=el("tr"); ["줄 번호","위험/주의","걸린 구문","왜 위험한지","이렇게 바꿔봐"].forEach(x=>h.append(el("th",x))); t.append(h);
+  for(const x of rows){
+    const tr=el("tr"),g=el("td"); g.append(el("span",x.lv==="못봄"?"못 봤음":x.lv,"tag "+x.lv));
+    tr.append(el("td",x.line,"n"),g,el("td",x.sql,"s"),el("td",x.why),el("td",x.fix)); t.append(tr);
+  }
+  if(rows.length)$("tbl").append(t);
+  // 같은 말이 줄줄이 나오지 않게 한 칸으로 묶는다
+  const group=(q,head,why)=>{
+    if(!q.length)return;
+    const d=el("div",null,"blind"),ln=[...new Set(q.map(x=>x.line))];
+    d.append(el("b",head+" "+q.length+"개: "),why,el("br"),"줄 번호: "+ln.join(", "),el("br"),q[0].fix); $("tbl").append(d);
+  };
+  group(prt,"일부만 본 곳","변수로 채우는 빈칸이 있거나 글이 길어서 잘릴 수 있어. 그래서 적혀 있는 부분만 봤어.");
+  group(dyn,"못 본 곳","실행할 때 만들어지는 SQL(EXEC, sp_executesql)이라 글자만 봐서는 알 수 없어.");
+}
+async function load(f){
+  if(!f)return;
+  try{box.value=decode(await f.arrayBuffer())}catch(e){return say("파일을 못 읽었어: "+f.name,true)}
+  box.scrollTop=0; run();
+}
+$("run").onclick=run;
+$("pick").onclick=()=>$("file").click();
+$("file").onchange=e=>{load(e.target.files[0]);e.target.value=""};
+document.querySelectorAll("input[name=ed]").forEach(x=>x.onchange=()=>{$("edbox").className="ed";if(box.value.trim())run()});
+box.oninput=()=>{if(shown){$("out").className="old";say("SQL이 바뀌었어. 다시 점검해줘.",true);shown=false}};
+addEventListener("dragover",e=>{e.preventDefault();box.className="drag"});
+addEventListener("dragleave",()=>box.className="");
+addEventListener("drop",e=>{
+  e.preventDefault();box.className="";
+  const f=e.dataTransfer.files;
+  if(f.length>1)return say("파일은 한 번에 하나만 넣어줘.",true);
+  if(f.length)load(f[0]); else{const s=e.dataTransfer.getData("text");if(s){box.value=s;run()}}
+});
+</script>
+</body>
+</html>
